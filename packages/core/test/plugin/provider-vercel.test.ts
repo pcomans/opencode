@@ -1,8 +1,7 @@
 import { describe, expect } from "bun:test"
 import { Cause, Clock, Effect, Exit, Layer, Schedule, Stream } from "effect"
 import { HttpClient, HttpClientRequest, HttpClientResponse } from "effect/http"
-import { LLM } from "@opencode/ai/effect"
-import { LLMClient, RequestExecutor } from "@opencode/ai/route"
+import { AI, ai } from "@opencode/ai/effect"
 import { Credential } from "@opencode/core/credential"
 import { Integration } from "@opencode/core/integration"
 import { Model } from "@opencode/core/model"
@@ -98,7 +97,7 @@ function backend() {
 
 const register = Effect.fn(function* (client: HttpClient.HttpClient) {
   const plugin = yield* Plugin.Service
-  const host = yield* PluginHost.make(plugin)
+  const host = yield* PluginHost.make(plugin, VercelPlugin.id)
   yield* VercelPlugin.effect(host).pipe(Effect.provideService(HttpClient.HttpClient, client))
   return yield* Integration.Service
 })
@@ -222,17 +221,12 @@ describe("Vercel OAuth", () => {
           package: "@opencode/ai/providers/vercel-ai-gateway",
         })
         const resolved = yield* ModelResolver.resolveModel(selected, undefined, stored?.value)
-        yield* LLMClient.stream(LLM.request({ model: resolved, prompt: "Hello" })).pipe(
-          Stream.runDrain,
-          Effect.provide(
-            Layer.fresh(
-              LLMClient.layer.pipe(
-                Layer.provide(RequestExecutor.layer),
-                Layer.provide(Layer.succeed(HttpClient.HttpClient, server.client)),
-              ),
-            ),
-          ),
-        )
+        yield* ai
+          .stream(ai.request({ model: resolved, prompt: "Hello" }))
+          .pipe(
+            Stream.runDrain,
+            Effect.provide(Layer.fresh(AI.layer.pipe(Layer.provide(Layer.succeed(HttpClient.HttpClient, server.client))))),
+          )
         expect(server.requests.at(-1)?.authorization).toBe(`Bearer ${token.access_token}`)
         expect(server.requests.at(-1)?.team).toBe(team.id)
         expect(server.requests.some((request) => /\/api-keys/.test(request.url))).toBe(false)
@@ -256,7 +250,7 @@ describe("Vercel OAuth", () => {
             methodID,
             access: "expired-access",
             refresh: "single-use-refresh",
-            expires: 0,
+            expires: 1,
             metadata: { clientID: "original-app", tokenEndpoint, custom: "keep", teamID: team.id, teamSlug: team.slug },
           }),
         })
@@ -325,7 +319,7 @@ describe("Vercel OAuth", () => {
             methodID,
             access: "expired-access",
             refresh: "saved-refresh",
-            expires: 0,
+            expires: 1,
             metadata: { clientID: "original-app", tokenEndpoint, teamID: team.id, teamSlug: team.slug },
           }),
         })
