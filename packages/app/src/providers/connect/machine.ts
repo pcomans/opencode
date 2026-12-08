@@ -1,5 +1,6 @@
 import type {
   FormAnswer,
+  FormField,
   IntegrationCommandConnectOutput,
   IntegrationInfo,
   IntegrationMethod,
@@ -10,6 +11,7 @@ import {
   selectProviderFormView,
   transitionProviderForm,
   type ProviderActiveForm,
+  type ProviderFormEffect,
   type ProviderFormEvent,
   type ProviderFormInput,
 } from "./form-machine"
@@ -35,6 +37,8 @@ export type ProviderSignIn =
       readonly browserFailed: boolean
       /** Set when the attempt also takes the redirect URL pasted from a browser that cannot reach the server. */
       readonly paste?: ProviderPaste
+      /** Set when the server finished the browser step and asks a follow-up form before it saves the credential. */
+      readonly setup?: ProviderSetup
     }
   | {
       readonly kind: "code"
@@ -64,6 +68,16 @@ export type ProviderPaste =
   | { readonly status: "submitting"; readonly value: string }
   /** The server took the URL and finishes the sign-in; polling reports how it ends. */
   | { readonly status: "accepted"; readonly value: string }
+
+/**
+ * The experimental follow-up form of a browser sign-in. Polling pauses while it is answered or sent, and resumes
+ * once the server takes the answer.
+ */
+export type ProviderSetup =
+  /** `error` is the server's rejection of the previous answer. */
+  | { readonly status: "answering"; readonly form: ProviderActiveForm; readonly error?: string }
+  /** `fields` restarts the form if the server rejects the answer. */
+  | { readonly status: "submitting"; readonly fields: readonly FormField[] }
 
 export type ProviderRetry =
   | { readonly type: "start" }
@@ -96,7 +110,8 @@ export type ProviderConnectState =
   | { readonly status: "disposed" }
 
 export type ProviderPollOutcome =
-  | { readonly status: "pending"; readonly output?: string }
+  /** `setup` is the follow-up form an OAuth attempt asks once the browser step is done. */
+  | { readonly status: "pending"; readonly output?: string; readonly setup?: readonly FormField[] }
   | { readonly status: "complete" }
   /** The attempt is over on the server; a retry starts a new one. */
   | { readonly status: "failed"; readonly error: string }
@@ -126,6 +141,9 @@ export type ProviderConnectEvent =
   /** The server took the pasted URL; the sign-in still settles through polling. */
   | { readonly type: "paste.accepted"; readonly attempt: number }
   | { readonly type: "paste.rejected"; readonly attempt: number; readonly error: string }
+  /** The server took the setup answer; polling reports how the sign-in ends. */
+  | { readonly type: "setup.accepted"; readonly attempt: number }
+  | { readonly type: "setup.rejected"; readonly attempt: number; readonly error: string }
   | { readonly type: "oauth.started"; readonly attempt: number; readonly authorization: ProviderAuthorization }
   | { readonly type: "command.started"; readonly attempt: number; readonly command: ProviderCommandAttempt }
   | { readonly type: "external.saved"; readonly attempt: number }
@@ -173,6 +191,12 @@ export type ProviderConnectEffect =
       readonly attempt: number
       readonly signIn: Extract<ProviderSignIn, { kind: "browser" }>
       readonly value: string
+    }
+  | {
+      readonly type: "setup"
+      readonly attempt: number
+      readonly signIn: Extract<ProviderSignIn, { kind: "browser" }>
+      readonly answer: FormAnswer
     }
   | { readonly type: "refresh"; readonly attempt: number; readonly method: ProviderConnectMethod }
   /** Reloads the catalogs without reporting back, for a credential saved after the dialog moved on. */
@@ -260,11 +284,9 @@ export function transitionProviderConnect(
   }
 
   if (state.status === "form") {
-    if (event.type === "form") return form(state, event.event)
+    const input = formEvent(event)
 
-    if (event.type !== "form.browser.opened") return unchanged(state)
-
-    return form(state, { type: "external.opened", attempt: event.browser, opened: event.opened })
+    return input ? form(state, input) : unchanged(state)
   }
 
   if (state.status === "starting") return started(state, event)
@@ -342,6 +364,7 @@ export function selectProviderConnectView(state: ProviderConnectState) {
   const methodIndex = "methodIndex" in state ? state.methodIndex : undefined
   const signIn = "signIn" in state ? state.signIn : undefined
   const authorization = signIn?.kind === "browser" || signIn?.kind === "code" ? signIn.authorization : undefined
+  const setup = signIn?.kind === "browser" && signIn.setup?.status === "answering" ? signIn.setup : undefined
 
   return {
     status: state.status,
@@ -353,7 +376,9 @@ export function selectProviderConnectView(state: ProviderConnectState) {
     authorization,
     browserFailed: signIn?.kind === "browser" && signIn.browserFailed,
     commandOutput: signIn?.kind === "command" ? signIn.output : "",
-    form: state.status === "form" ? selectProviderFormView(state.form) : undefined,
+    form: state.status === "form" ? selectProviderFormView(state.form) : setup && selectProviderFormView(setup.form),
+    /** The server's rejection of the previous setup answer. */
+    formError: setup?.error,
     entryError: state.status === "entering" ? state.error : undefined,
     paste:
       state.status === "waiting" && signIn?.kind === "browser" && signIn.paste ? pasteView(signIn.paste) : undefined,
@@ -378,6 +403,9 @@ function screen(state: ProviderConnectState): ProviderConnectScreen {
   if (state.status === "form") return "form"
 
   if (state.status === "failed") return "failed"
+
+  if (state.status === "waiting" && state.signIn.kind === "browser" && state.signIn.setup)
+    return state.signIn.setup.status === "answering" ? "form" : "busy"
 
   // An external method has no view of its own, so it shows progress until the dialog moves on.
   if ("signIn" in state && state.signIn.kind !== "external") return state.signIn.kind
@@ -414,18 +442,26 @@ function form(state: Extract<ProviderConnectState, { status: "form" }>, event: P
   if (next.state.status === "completed")
     return select(state.catalog, state.methodIndex, state.attempt + 1, next.state.answer)
 
-  return {
-    state: { ...state, form: next.state },
-    effects: next.effects.map(
-      (effect): ProviderConnectEffect => ({
-        type: "form.open.browser",
-        attempt: state.attempt,
-        browser: effect.attempt,
-        url: effect.url,
-        timeoutMs: effect.timeoutMs,
-      }),
-    ),
-  }
+  return { state: { ...state, form: next.state }, effects: formEffects(state.attempt, next.effects) }
+}
+
+function formEvent(event: ProviderConnectEvent): ProviderFormEvent | undefined {
+  if (event.type === "form") return event.event
+
+  if (event.type === "form.browser.opened")
+    return { type: "external.opened", attempt: event.browser, opened: event.opened }
+}
+
+function formEffects(attempt: number, effects: readonly ProviderFormEffect[]) {
+  return effects.map(
+    (effect): ProviderConnectEffect => ({
+      type: "form.open.browser",
+      attempt,
+      browser: effect.attempt,
+      url: effect.url,
+      timeoutMs: effect.timeoutMs,
+    }),
+  )
 }
 
 function started(
@@ -476,6 +512,10 @@ function polled(
   state: Extract<ProviderConnectState, { status: "waiting" }>,
   event: ProviderConnectEvent,
 ): ProviderConnectTransition {
+  const signIn = state.signIn
+
+  if (signIn.kind === "browser" && signIn.setup) return setup(state, signIn, signIn.setup, event)
+
   if (
     event.type === "paste.changed" ||
     event.type === "paste.toggled" ||
@@ -491,6 +531,8 @@ function polled(
   if (outcome.status === "complete") return refresh(state, state.signIn)
 
   if (outcome.status === "pending") {
+    if (outcome.setup && signIn.kind === "browser") return ask(state, signIn, outcome.setup)
+
     const next =
       state.signIn.kind === "command" ? { ...state, signIn: { ...state.signIn, output: outcome.output ?? "" } } : state
 
@@ -504,6 +546,77 @@ function polled(
       : { type: "start" }
 
   return unchanged({ ...selection(state, state.attempt), status: "failed", error: outcome.error, retry })
+}
+
+type BrowserSignIn = Extract<ProviderSignIn, { kind: "browser" }>
+
+// Answers the setup form; a sent answer resumes polling once the server takes it, or asks again with its error.
+function setup(
+  state: Extract<ProviderConnectState, { status: "waiting" }>,
+  signIn: BrowserSignIn,
+  current: ProviderSetup,
+  event: ProviderConnectEvent,
+): ProviderConnectTransition {
+  if (current.status === "answering") {
+    const input = formEvent(event)
+
+    if (!input) return unchanged(state)
+    const next = transitionProviderForm(current.form, input)
+
+    if (next.state === current.form) return unchanged(state)
+
+    if (next.state.status === "completed") return submitSetup(state, signIn, current.form.fields, next.state.answer)
+
+    return {
+      state: { ...state, signIn: { ...signIn, setup: { ...current, form: next.state } } },
+      effects: formEffects(state.attempt, next.effects),
+    }
+  }
+
+  if (event.type === "setup.rejected") return ask(state, signIn, current.fields, event.error)
+
+  if (event.type !== "setup.accepted") return unchanged(state)
+  const resumed = { ...signIn, setup: undefined }
+
+  return {
+    state: { ...state, signIn: resumed },
+    effects: [{ type: "poll", attempt: state.attempt, signIn: resumed, delay: false }],
+  }
+}
+
+// Shows the setup form; `error` is the server's rejection of the previous answer.
+function ask(
+  state: Extract<ProviderConnectState, { status: "waiting" }>,
+  signIn: BrowserSignIn,
+  fields: readonly FormField[],
+  error?: string,
+): ProviderConnectTransition {
+  const form = createProviderFormState(fields)
+
+  if (form.status === "active")
+    return unchanged({ ...state, signIn: { ...signIn, setup: { status: "answering", form, error } } })
+
+  if (error === undefined) return submitSetup(state, signIn, fields, form.answer)
+
+  // A form of hidden fields answers itself, so the user has nothing to change after a rejection.
+  return {
+    state: { ...selection(state, state.attempt), status: "failed", error, retry: { type: "start" } },
+    effects: [{ type: "cancel", target: "oauth", attemptID: signIn.authorization.attemptID }],
+  }
+}
+
+function submitSetup(
+  state: Extract<ProviderConnectState, { status: "waiting" }>,
+  signIn: BrowserSignIn,
+  fields: readonly FormField[],
+  answer: FormAnswer,
+): ProviderConnectTransition {
+  const next: BrowserSignIn = { ...signIn, setup: { status: "submitting", fields } }
+
+  return {
+    state: { ...state, signIn: next },
+    effects: [{ type: "setup", attempt: state.attempt, signIn: next, answer }],
+  }
 }
 
 // A paste only hands the server the URL: polling keeps running and reports how the sign-in ends.

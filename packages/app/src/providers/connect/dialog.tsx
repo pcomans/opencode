@@ -561,6 +561,8 @@ function ProviderSteps(props: { provider: string; controller: ProviderDialogCont
       if (value === "required") return language.t("provider.connect.form.required")
 
       if (value === "number") return language.t("provider.connect.form.number")
+
+      return connect().formError
     }
 
     function FormError() {
@@ -642,6 +644,7 @@ function ProviderSteps(props: { provider: string; controller: ProviderDialogCont
                       />
                     </div>
                   </Show>
+                  <FormError />
                   <StepActions>
                     <Button
                       variant="ghost"
@@ -714,6 +717,7 @@ function ProviderSteps(props: { provider: string; controller: ProviderDialogCont
                     <Show when={issue(step())}>
                       {(message) => <div class="text-xs text-v2-text-text-muted">{message()}</div>}
                     </Show>
+                    <FormError />
                     <StepActions>
                       <Button
                         variant="submit"

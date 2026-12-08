@@ -2203,7 +2203,7 @@ test("providers: adding an account starts a lone method once", async ({ page, co
   const popup = page.waitForEvent("popup")
   await dialog.getByRole("button", { name: "Add account", exact: true }).click()
   await popup
-  await expect(dialog.getByRole("textbox", { name: "Confirmation code", exact: true })).toHaveValue("GH12-3456")
+  await expect(dialog.getByRole("textbox", { name: "Confirmation code" })).toHaveValue("GH12-3456")
   await expect.poll(() => attempts).toEqual(["github-copilot"])
   expect(attempts).toEqual(["github-copilot"])
 })
@@ -3008,6 +3008,7 @@ test("providers: OAuth waits for a billing team before connecting", async ({ pag
   await context.route("https://auth.example.test/**", (route) => route.fulfill({ body: "Sign in" }))
   const state = { teamID: "", authorized: false }
   const answers: unknown[] = []
+
   const { settings } = await open(page, {
     provider: () => ({
       all: [{ id: "vercel", name: "Vercel AI Gateway", models: {} }],
@@ -3057,18 +3058,19 @@ test("providers: OAuth waits for a billing team before connecting", async ({ pag
               },
             },
     onIntegrationOAuthComplete: (input) => {
-      answers.push(input.answer)
-      state.teamID = String(input.answer?.teamID)
+      answers.push(input.body)
+      state.teamID = "team_playground"
     },
   })
+
   await settings.getByRole("tab", { name: "Providers", exact: true }).click()
   await settings.getByRole("button", { name: "Show more providers", exact: true }).click()
   const popup = page.waitForEvent("popup")
   await page.getByRole("dialog").locator('[data-provider-id="vercel"]').click()
   await popup
   const dialog = page.getByRole("dialog")
-  await expect(dialog.getByText("Waiting for authorization…", { exact: true })).toBeVisible()
-  await expect(dialog.getByRole("textbox", { name: "Confirmation code", exact: true })).toHaveCount(0)
+  await expect(dialog.getByRole("button", { name: "Waiting for authorization", exact: true })).toBeVisible()
+  await expect(dialog.getByRole("textbox", { name: "Confirmation code" })).toHaveCount(0)
   state.authorized = true
   const picker = page.getByRole("radiogroup", { name: "Choose a billing team", exact: true })
   await expect(picker.getByRole("radio")).toHaveCount(2)
@@ -3080,5 +3082,5 @@ test("providers: OAuth waits for a billing team before connecting", async ({ pag
   await page.screenshot({ path: test.info().outputPath("billing-team-picker.png") })
   await next.click()
   await expect(page.getByText("Vercel AI Gateway connected", { exact: true })).toBeVisible()
-  expect(answers).toEqual([{ region: "us", teamID: "team_playground" }])
+  expect(answers).toEqual([{ experimental: { answer: { region: "us", teamID: "team_playground" } } }])
 })
