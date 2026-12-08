@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test"
+import type { FormField } from "@opencode/client/promise"
 import {
   selectProviderConnectView,
   startProviderConnect,
@@ -510,4 +511,139 @@ test("Back while the form opens the browser ignores the late result", () => {
   expect(
     transitionProviderConnect(back.state, { type: "form.browser.opened", attempt: 1, browser: 1, opened: true }).state,
   ).toBe(back.state)
+})
+
+const billing: FormField[] = [
+  { key: "region", type: "string", required: true, hidden: true, default: "us" },
+  {
+    key: "teamID",
+    type: "string",
+    required: true,
+    title: "Choose a billing team",
+    options: [
+      { value: "team_a", label: "Team A" },
+      { value: "team_b", label: "Team B" },
+    ],
+  },
+]
+
+// A browser sign-in whose server finished the browser step and asks the setup form.
+function askingSetup(setup: FormField[] = billing) {
+  const starting = replay([loaded([oauth])])
+  const start = starting.effects.find((effect) => effect.type === "start")
+
+  if (start?.type !== "start") throw new Error("expected a start effect")
+  const attempt = start.attempt
+
+  const state = transitionProviderConnect(starting.state, {
+    type: "oauth.started",
+    attempt,
+    authorization: authorization("auto"),
+  }).state
+
+  const asked = transitionProviderConnect(state, { type: "polled", attempt, outcome: { status: "pending", setup } })
+
+  return { attempt, ...asked }
+}
+
+function answerTeam(state: ProviderConnectState, team: string) {
+  return replay(
+    [
+      { type: "form", event: { type: "choice.selected", value: team } },
+      { type: "form", event: { type: "step.submitted" } },
+    ],
+    state,
+  )
+}
+
+test("a setup form asked while waiting sends its answer, shows a rejection, and resumes polling once accepted", () => {
+  const asked = askingSetup()
+  // Polling pauses while the user answers.
+  expect(asked.effects).toEqual([])
+  expect(selectProviderConnectView(asked.state)).toMatchObject({
+    screen: "form",
+    form: { kind: "choice", title: "Choose a billing team" },
+    formError: undefined,
+    authorizing: true,
+  })
+
+  const sent = answerTeam(asked.state, "team_a")
+  expect(sent.effects).toMatchObject([
+    {
+      type: "setup",
+      attempt: asked.attempt,
+      signIn: { authorization: { attemptID: "att_1" } },
+      answer: { region: "us", teamID: "team_a" },
+    },
+  ])
+  expect(selectProviderConnectView(sent.state).screen).toBe("busy")
+
+  const rejected = transitionProviderConnect(sent.state, {
+    type: "setup.rejected",
+    attempt: asked.attempt,
+    error: "Team A has no AI Gateway access",
+  })
+
+  expect(rejected.effects).toEqual([])
+  expect(selectProviderConnectView(rejected.state)).toMatchObject({
+    screen: "form",
+    form: { kind: "choice" },
+    formError: "Team A has no AI Gateway access",
+  })
+
+  const resent = answerTeam(rejected.state, "team_b")
+  expect(resent.effects).toMatchObject([{ type: "setup", answer: { region: "us", teamID: "team_b" } }])
+
+  const accepted = transitionProviderConnect(resent.state, { type: "setup.accepted", attempt: asked.attempt })
+  expect(accepted.effects).toMatchObject([
+    { type: "poll", attempt: asked.attempt, delay: false, signIn: { authorization: { attemptID: "att_1" } } },
+  ])
+  expect(selectProviderConnectView(accepted.state)).toMatchObject({ screen: "browser", form: undefined })
+
+  const connected = replay(
+    [
+      { type: "polled", attempt: asked.attempt, outcome: { status: "complete" } },
+      { type: "refresh.succeeded", attempt: asked.attempt + 1 },
+    ],
+    accepted.state,
+  )
+
+  expect(connected.state.status).toBe("connected")
+  expect(connected.effects).toEqual([{ type: "complete", method: oauth }])
+})
+
+test.each([
+  { name: "Back", leave: { type: "back" } as const, status: "choosing" },
+  { name: "closing the connection", leave: { type: "disposed" } as const, status: "disposed" },
+])("$name during setup cancels the attempt and ignores a late setup result", (row) => {
+  const asked = askingSetup()
+  const sent = answerTeam(asked.state, "team_a")
+
+  for (const state of [asked.state, sent.state]) {
+    const left = transitionProviderConnect(state, row.leave)
+    expect(left.state.status).toBe(row.status)
+    expect(left.effects).toEqual([{ type: "poll.stop" }, { type: "cancel", target: "oauth", attemptID: "att_1" }])
+
+    expect(transitionProviderConnect(left.state, { type: "setup.accepted", attempt: asked.attempt })).toEqual({
+      state: left.state,
+      effects: [],
+    })
+    expect(
+      transitionProviderConnect(left.state, { type: "setup.rejected", attempt: asked.attempt, error: "late" }),
+    ).toEqual({ state: left.state, effects: [] })
+  }
+})
+
+test("a setup form of hidden fields sends its defaults, and fails when the server rejects them", () => {
+  const asked = askingSetup([{ key: "region", type: "string", required: true, hidden: true, default: "us" }])
+  expect(asked.effects).toMatchObject([{ type: "setup", answer: { region: "us" } }])
+
+  const rejected = transitionProviderConnect(asked.state, {
+    type: "setup.rejected",
+    attempt: asked.attempt,
+    error: "Unknown region",
+  })
+
+  expect(selectProviderConnectView(rejected.state)).toMatchObject({ screen: "failed", error: "Unknown region" })
+  expect(rejected.effects).toEqual([{ type: "cancel", target: "oauth", attemptID: "att_1" }])
 })

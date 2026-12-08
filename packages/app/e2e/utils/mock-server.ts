@@ -1,5 +1,5 @@
 import type { Page } from "@playwright/test"
-import type { OpenCodeEvent, AutomationInfo, SessionMessageInfo } from "@opencode/client/promise"
+import type { OpenCodeEvent, AutomationInfo, FormFields, SessionMessageInfo } from "@opencode/client/promise"
 import { Permission } from "@opencode/schema/permission"
 import { artifactKind, artifactMime } from "@opencode/util/artifact"
 import { Model } from "@opencode/schema/model"
@@ -127,11 +127,16 @@ export interface MockServerConfig {
   // `paste` starts a sign-in that also accepts the redirect URL pasted from the browser.
   onIntegrationOAuth?: (input: { integrationID: string; directory: string; body: unknown }) => {
     url: string
+    instructions?: string
     paste?: boolean
   }
-  // Answers status polls for an OAuth attempt; without it every attempt stays pending.
-  onIntegrationOAuthStatus?: (attemptID: string) => "pending" | "complete"
-  // Accepts a pasted redirect URL (POST .../connect/oauth/:attemptID/complete). Without it, pastes answer 501.
+  // Answers status polls for an OAuth attempt; without it every attempt stays pending. A pending attempt may ask a
+  // follow-up form (`experimental.setup`), which the client answers through the complete endpoint below.
+  onIntegrationOAuthStatus?: (
+    attemptID: string,
+  ) => "pending" | "complete" | { status: "pending"; experimental: { setup: FormFields } }
+  // Accepts a pasted redirect URL or a setup answer (POST .../connect/oauth/:attemptID/complete). Without it, both
+  // answer 501.
   onIntegrationOAuthComplete?: (input: { attemptID: string; body: unknown }) => void
   // Returning true fails the next `/api/mcp/resource` listing with a 500.
   mcpResourceFailures?: () => boolean
@@ -884,7 +889,7 @@ function mockHandlers(
             const data = {
               attemptID,
               url: started.url,
-              instructions: "",
+              instructions: started.instructions ?? "",
               mode: "auto",
               time: { created, expires: created + 600_000 },
             }
@@ -897,11 +902,12 @@ function mockHandlers(
             const created = state.attempts.get(ctx.params.attemptID)
 
             if (created === undefined) return Effect.fail(new MockNotFound({ message: "OAuth attempt not found" }))
+            const status = config.onIntegrationOAuthStatus?.(ctx.params.attemptID) ?? "pending"
 
             return Effect.succeed({
               location: location(config, requestDirectory(config, ctx.request)),
               data: {
-                status: config.onIntegrationOAuthStatus?.(ctx.params.attemptID) ?? "pending",
+                ...(status === "pending" || status === "complete" ? { status } : status),
                 time: { created, expires: created + 600_000 },
               },
             })
@@ -909,7 +915,7 @@ function mockHandlers(
         integrationOAuthComplete: (ctx) => {
           const complete = config.onIntegrationOAuthComplete
 
-          if (!complete) return unsupported("complete pasted OAuth sign-ins", "onIntegrationOAuthComplete")
+          if (!complete) return unsupported("complete OAuth sign-ins", "onIntegrationOAuthComplete")
 
           return Effect.sync(() => complete({ attemptID: ctx.params.attemptID, body: ctx.payload })).pipe(
             Effect.andThen(noContent),

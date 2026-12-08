@@ -74,6 +74,16 @@ export type IntegrationOAuthMethodRegistration = {
   /** Signs the credential out remotely before it is removed. A failure is logged and the credential is still removed. */
   readonly revoke?: (credential: Credential.OAuth) => Effect.Effect<void, unknown>
   readonly label?: (credential: Credential.OAuth) => string | undefined
+  readonly experimental?: {
+    /** Experimental: may change without compatibility guarantees. Runs before saving the credential. */
+    readonly setup: (credential: Credential.OAuth) => Effect.Effect<
+      {
+        readonly fields: Form.Fields
+        readonly complete: (answer: Form.Answer) => Effect.Effect<Credential.OAuth, unknown>
+      },
+      unknown
+    >
+  }
 }
 export type IntegrationMethodRegistration =
   | IntegrationOAuthMethodRegistration

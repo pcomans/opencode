@@ -414,6 +414,23 @@ export function createProviderDialogController(options: {
       return
     }
 
+    if (effect.type === "setup") {
+      void serverSDK.api.integration.oauth
+        .complete({
+          integrationID,
+          attemptID: effect.signIn.authorization.attemptID,
+          location,
+          experimental: { answer: effect.answer },
+        })
+        .then(
+          () => result({ type: "setup.accepted", attempt: effect.attempt }),
+          (error) =>
+            result({ type: "setup.rejected", attempt: effect.attempt, error: formatServerError(error, language.t) }),
+        )
+
+      return
+    }
+
     if (effect.type === "sync") return void sync()
 
     void refresh(effect, integrationID, result)
@@ -500,7 +517,7 @@ export function createProviderDialogController(options: {
         (response) => {
           const status = response.data
 
-          if (status.status === "pending") return polled({ status: "pending" })
+          if (status.status === "pending") return polled({ status: "pending", setup: status.experimental?.setup })
 
           if (status.status === "complete") return polled({ status: "complete" })
 
