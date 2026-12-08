@@ -48,9 +48,7 @@ export const VercelPlugin = define<HttpClient.HttpClient | Scope.Scope | Flag.Se
             // TODO(opencode): replace with the client ID of OpenCode's Vercel OAuth app.
             const clientID = process.env.OPENCODE_VERCEL_CLIENT_ID
             if (!clientID)
-              return yield* Effect.fail(
-                new Error("Sign in with Vercel needs a client ID in OPENCODE_VERCEL_CLIENT_ID."),
-              )
+              return yield* Effect.fail(new Error("Sign in with Vercel needs a client ID in OPENCODE_VERCEL_CLIENT_ID."))
             const discovery = yield* send(
               http,
               HttpClientRequest.get("https://vercel.com/.well-known/openid-configuration"),
@@ -156,11 +154,7 @@ export const VercelPlugin = define<HttpClient.HttpClient | Scope.Scope | Flag.Se
         experimental: {
           setup: (value) =>
             Effect.gen(function* () {
-              const teams = yield* Effect.filter(
-                (yield* listTeams(http, value.access)).filter((team) => !team.limited),
-                (team) => granted(http, value.access, team.id),
-                { concurrency: 8 },
-              )
+              const teams = (yield* listTeams(http, value.access)).filter((team) => !team.limited)
               if (!teams.length)
                 return yield* Effect.fail(
                   new Error(
@@ -242,25 +236,6 @@ function listTeams(
     if (page.pagination.next === null) return page.teams
     return [...page.teams, ...(yield* listTeams(http, access, page.pagination.next))]
   })
-}
-
-// Vercel's consent page authorizes the app for the teams the user picks there, while the team list shows every team
-// the user belongs to. AI Gateway answers 401 or 403 for a team the token can't bill.
-function granted(http: HttpClient.HttpClient, access: string, teamID: string) {
-  return send(
-    http,
-    HttpClientRequest.get("https://ai-gateway.vercel.sh/v1/credits").pipe(
-      HttpClientRequest.bearerToken(access),
-      HttpClientRequest.setHeader("x-vercel-ai-gateway-team", teamID),
-      HttpClientRequest.setUrlParams({ teamId: teamID }),
-    ),
-  ).pipe(
-    Effect.flatMap((response) =>
-      response.status === 401 || response.status === 403
-        ? Effect.succeed(false)
-        : success(response).pipe(Effect.as(true)),
-    ),
-  )
 }
 
 function credential(token: typeof Token.Type, metadata: Readonly<Record<string, unknown>>) {
