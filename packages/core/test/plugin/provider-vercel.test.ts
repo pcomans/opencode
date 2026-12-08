@@ -51,6 +51,8 @@ function backend() {
       status: number
       body: unknown
     }[],
+    // AI Gateway's answer to the credits check, by team ID; teams not listed are granted.
+    credits: {} as Record<string, number>,
   }
   const client = HttpClient.make((request) =>
     Effect.gen(function* () {
@@ -82,6 +84,10 @@ function backend() {
         if (web.url.startsWith("https://api.vercel.com/v2/teams?")) {
           const reply = replies.teams.shift()
           return reply ? Response.json(reply.body, { status: reply.status }) : new Response(null, { status: 500 })
+        }
+        if (web.url.startsWith("https://ai-gateway.vercel.sh/v1/credits?")) {
+          const teamID = new URL(web.url).searchParams.get("teamId") ?? ""
+          return Response.json({ balance: "1", total_used: "0" }, { status: replies.credits[teamID] ?? 200 })
         }
         if (web.url === "https://ai-gateway.vercel.sh/v1/responses") {
           return new Response('data: {"type":"response.completed","response":{"id":"resp_fixture"}}\n\n', {
@@ -262,7 +268,9 @@ describe("Vercel OAuth", () => {
           .stream(ai.request({ model: resolved, prompt: "Hello" }))
           .pipe(
             Stream.runDrain,
-            Effect.provide(Layer.fresh(AI.layer.pipe(Layer.provide(Layer.succeed(HttpClient.HttpClient, server.client))))),
+            Effect.provide(
+              Layer.fresh(AI.layer.pipe(Layer.provide(Layer.succeed(HttpClient.HttpClient, server.client)))),
+            ),
           )
         expect(server.requests.at(-1)?.authorization).toBe(`Bearer ${token.access_token}`)
         expect(server.requests.at(-1)?.team).toBe(team.id)
@@ -471,9 +479,7 @@ describe("Vercel OAuth", () => {
       })
       server.replies.teams.push({ status: 200, body: { teams: [team], pagination: { next: null } } })
       const integrations = yield* register(server.client)
-      const attempts = yield* Effect.all(
-        ["First", "Second"].map((label) => connect(integrations, label)),
-      )
+      const attempts = yield* Effect.all(["First", "Second"].map((label) => connect(integrations, label)))
       const urls = attempts.map((attempt) => new URL(attempt.url))
       expect(urls[0]?.searchParams.get("state")).not.toBe(urls[1]?.searchParams.get("state"))
       expect(urls[0]?.searchParams.get("code_challenge")).not.toBe(urls[1]?.searchParams.get("code_challenge"))
@@ -540,8 +546,57 @@ describe("Vercel OAuth", () => {
       expect(yield* credentials.list(integrationID)).toEqual([])
     }),
   )
+  it.live("lists only the teams AI Gateway bills for the token", () =>
+    Effect.gen(function* () {
+      const server = backend()
+      server.replies.teams = [
+        {
+          status: 200,
+          body: {
+            teams: [
+              team,
+              { id: "team_other", slug: "other", name: "Other" },
+              { id: "team_denied", slug: "denied", name: "Denied" },
+            ],
+            pagination: { next: null },
+          },
+        },
+      ]
+      server.replies.credits = { team_other: 401, team_denied: 403 }
+      const integrations = yield* register(server.client)
+      const attempt = yield* login(integrations)
+      const status = yield* ready(integrations, attempt.attemptID)
+      if (status.status !== "pending") throw new Error("Expected team choice")
+      expect(status.experimental?.setup).toEqual([
+        expect.objectContaining({
+          default: team.id,
+          options: [{ value: team.id, label: team.name, description: team.slug }],
+        }),
+      ])
+      expect(
+        server.requests
+          .filter((request) => request.url.includes("/v1/credits"))
+          .map((request) => [request.team, request.authorization]),
+      ).toEqual([team.id, "team_other", "team_denied"].map((id) => [id, `Bearer ${token.access_token}`]))
+      yield* integrations.oauth.cancel({ integrationID, attemptID: attempt.attemptID })
+    }),
+  )
   ;[
     { name: "missing team permission", status: 403, body: {}, message: "Team Read" },
+    {
+      name: "no team AI Gateway bills",
+      status: 200,
+      body: { teams: [team], pagination: { next: null } },
+      credits: { [team.id]: 403 },
+      message: "No authorized",
+    },
+    {
+      name: "AI Gateway error during the team check",
+      status: 200,
+      body: { teams: [team], pagination: { next: null } },
+      credits: { [team.id]: 500 },
+      message: "Vercel authorization failed (500)",
+    },
     {
       name: "no authorized teams",
       status: 200,
@@ -571,6 +626,7 @@ describe("Vercel OAuth", () => {
       Effect.gen(function* () {
         const server = backend()
         server.replies.teams = [scenario]
+        server.replies.credits = scenario.credits ?? {}
         const integrations = yield* register(server.client)
         const credentials = yield* Credential.Service
         const attempt = yield* login(integrations)
