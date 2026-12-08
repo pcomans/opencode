@@ -199,6 +199,7 @@ describe("Vercel OAuth", () => {
           response_type: "code",
           code_challenge_method: "S256",
           scope: "openid offline_access",
+          prompt: "consent",
         })
         expect(attempt.mode).toBe("auto")
         expect(attempt.instructions).toContain("choose the team")
@@ -223,7 +224,10 @@ describe("Vercel OAuth", () => {
           ).toString("base64url"),
         )
         const setup = yield* ready(integrations, attempt.attemptID)
-        expect(setup).toMatchObject({ status: "pending", experimental: { setup: [{ options: [{ value: team.id }] }] } })
+        expect(setup).toMatchObject({
+          status: "pending",
+          experimental: { setup: [{ options: [{ value: team.id }, { value: "not-listed" }] }] },
+        })
         expect(yield* credentials.list(integrationID)).toEqual([])
         expect(JSON.stringify(setup)).not.toContain(token.access_token)
         expect(JSON.stringify(setup)).not.toContain(token.refresh_token)
@@ -238,7 +242,7 @@ describe("Vercel OAuth", () => {
         expect(yield* credentials.list(integrationID)).toEqual([])
         expect(yield* integrations.oauth.status({ integrationID, attemptID: attempt.attemptID })).toMatchObject({
           status: "pending",
-          experimental: { setup: [{ options: [{ value: team.id }] }] },
+          experimental: { setup: [{ options: [{ value: team.id }, { value: "not-listed" }] }] },
         })
         const status = yield* terminal(integrations, attempt.attemptID)
         expect(status.status).toBe("complete")
@@ -262,7 +266,9 @@ describe("Vercel OAuth", () => {
           .stream(ai.request({ model: resolved, prompt: "Hello" }))
           .pipe(
             Stream.runDrain,
-            Effect.provide(Layer.fresh(AI.layer.pipe(Layer.provide(Layer.succeed(HttpClient.HttpClient, server.client))))),
+            Effect.provide(
+              Layer.fresh(AI.layer.pipe(Layer.provide(Layer.succeed(HttpClient.HttpClient, server.client)))),
+            ),
           )
         expect(server.requests.at(-1)?.authorization).toBe(`Bearer ${token.access_token}`)
         expect(server.requests.at(-1)?.team).toBe(team.id)
@@ -471,9 +477,7 @@ describe("Vercel OAuth", () => {
       })
       server.replies.teams.push({ status: 200, body: { teams: [team], pagination: { next: null } } })
       const integrations = yield* register(server.client)
-      const attempts = yield* Effect.all(
-        ["First", "Second"].map((label) => connect(integrations, label)),
-      )
+      const attempts = yield* Effect.all(["First", "Second"].map((label) => connect(integrations, label)))
       const urls = attempts.map((attempt) => new URL(attempt.url))
       expect(urls[0]?.searchParams.get("state")).not.toBe(urls[1]?.searchParams.get("state"))
       expect(urls[0]?.searchParams.get("code_challenge")).not.toBe(urls[1]?.searchParams.get("code_challenge"))
@@ -531,6 +535,11 @@ describe("Vercel OAuth", () => {
           options: [
             { value: team.id, label: team.name, description: team.slug },
             { value: "team_other", label: "Other", description: "other" },
+            {
+              value: "not-listed",
+              label: "My team isn't listed",
+              description: "Sign in again and install OpenCode on it",
+            },
           ],
         }),
       ])
@@ -540,19 +549,37 @@ describe("Vercel OAuth", () => {
       expect(yield* credentials.list(integrationID)).toEqual([])
     }),
   )
+  it.live("ends sign-in with install guidance when the team isn't listed", () =>
+    Effect.gen(function* () {
+      const server = backend()
+      const integrations = yield* register(server.client)
+      const credentials = yield* Credential.Service
+      const attempt = yield* login(integrations)
+      yield* ready(integrations, attempt.attemptID)
+      const result = yield* integrations.oauth
+        .complete({ integrationID, attemptID: attempt.attemptID, experimental: { answer: { teamID: "not-listed" } } })
+        .pipe(Effect.exit)
+      expect(Exit.isFailure(result)).toBe(true)
+      expect(yield* integrations.oauth.status({ integrationID, attemptID: attempt.attemptID })).toMatchObject({
+        status: "failed",
+        message: "Sign in with Vercel again and install OpenCode on your team on Vercel's consent page.",
+      })
+      expect(yield* credentials.list(integrationID)).toEqual([])
+    }),
+  )
   ;[
     { name: "missing team permission", status: 403, body: {}, message: "Team Read" },
     {
       name: "no authorized teams",
       status: 200,
       body: { teams: [], pagination: { next: null } },
-      message: "No authorized",
+      message: "isn't installed on any",
     },
     {
       name: "only limited teams",
       status: 200,
       body: { teams: [{ ...team, limited: true }], pagination: { next: null } },
-      message: "No authorized",
+      message: "isn't installed on any",
     },
     {
       name: "malformed team response",

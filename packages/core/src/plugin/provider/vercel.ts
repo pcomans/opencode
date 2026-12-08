@@ -10,6 +10,7 @@ import { Integration } from "../../integration.js"
 import { OauthCallbackPage } from "../../oauth/page.js"
 
 const methodID = Integration.MethodID.make("gateway-oauth")
+const notListed = "not-listed"
 const issuer = "https://vercel.com"
 const Discovery = Schema.Struct({
   authorization_endpoint: Schema.NonEmptyString,
@@ -48,7 +49,9 @@ export const VercelPlugin = define<HttpClient.HttpClient | Scope.Scope | Flag.Se
             // TODO(opencode): replace with the client ID of OpenCode's Vercel OAuth app.
             const clientID = process.env.OPENCODE_VERCEL_CLIENT_ID
             if (!clientID)
-              return yield* Effect.fail(new Error("Sign in with Vercel needs a client ID in OPENCODE_VERCEL_CLIENT_ID."))
+              return yield* Effect.fail(
+                new Error("Sign in with Vercel needs a client ID in OPENCODE_VERCEL_CLIENT_ID."),
+              )
             const discovery = yield* send(
               http,
               HttpClientRequest.get("https://vercel.com/.well-known/openid-configuration"),
@@ -115,6 +118,9 @@ export const VercelPlugin = define<HttpClient.HttpClient | Scope.Scope | Flag.Se
                 redirect_uri: redirect,
                 // AI Gateway → Use is configured on the app; offline_access requests refresh tokens.
                 scope: "openid offline_access",
+                // Vercel otherwise skips its consent page for returning users, which is where they install the app on
+                // more teams.
+                prompt: "consent",
                 code_challenge: challenge,
                 code_challenge_method: "S256",
                 state,
@@ -158,7 +164,7 @@ export const VercelPlugin = define<HttpClient.HttpClient | Scope.Scope | Flag.Se
               if (!teams.length)
                 return yield* Effect.fail(
                   new Error(
-                    "No authorized Vercel teams are available. Sign in again and authorize a team with Team Read and AI Gateway Use access.",
+                    "OpenCode isn't installed on any of your Vercel teams. Sign in with Vercel again and install it on a team.",
                   ),
                 )
               return {
@@ -170,12 +176,25 @@ export const VercelPlugin = define<HttpClient.HttpClient | Scope.Scope | Flag.Se
                     description: "AI Gateway usage will be billed to this Vercel team.",
                     required: true,
                     ...(teams.length === 1 ? { default: teams[0].id } : {}),
-                    options: teams.map((team) => ({ value: team.id, label: team.name, description: team.slug })),
+                    options: [
+                      ...teams.map((team) => ({ value: team.id, label: team.name, description: team.slug })),
+                      {
+                        value: notListed,
+                        label: "My team isn't listed",
+                        description: "Sign in again and install OpenCode on it",
+                      },
+                    ],
                   },
                 ] as const,
                 complete: (answer: Form.Answer) => {
                   const team = teams.find((team) => team.id === answer.teamID)
-                  if (!team) return Effect.fail(new Error("Choose an authorized Vercel billing team."))
+                  // The form only accepts listed options, so anything else is "My team isn't listed".
+                  if (!team)
+                    return Effect.fail(
+                      new Error(
+                        "Sign in with Vercel again and install OpenCode on your team on Vercel's consent page.",
+                      ),
+                    )
                   return Effect.succeed(
                     Credential.OAuth.make({
                       ...value,
