@@ -5,6 +5,7 @@ import type { ServerResponse } from "node:http"
 import { define } from "@opencode/plugin/effect/plugin"
 import { Form } from "@opencode/schema/form"
 import { Credential } from "../../credential.js"
+import { Flag } from "../../flag.js"
 import { Integration } from "../../integration.js"
 import { OauthCallbackPage } from "../../oauth/page.js"
 
@@ -33,9 +34,10 @@ const Teams = Schema.Struct({
   pagination: Schema.Struct({ next: Schema.NullOr(Schema.Number) }),
 })
 
-export const VercelPlugin = define<HttpClient.HttpClient | Scope.Scope>({
+export const VercelPlugin = define<HttpClient.HttpClient | Scope.Scope | Flag.Service>({
   id: "opencode.provider.vercel",
   effect: Effect.fn(function* (ctx) {
+    if (!(yield* Flag.enabled("vercel_signin"))) return
     const http = yield* HttpClient.HttpClient
     yield* ctx.integration.transform((editor) => {
       editor.method.update({
@@ -43,7 +45,10 @@ export const VercelPlugin = define<HttpClient.HttpClient | Scope.Scope>({
         method: { id: methodID, type: "oauth", label: "Sign in with Vercel" },
         authorize: () =>
           Effect.gen(function* () {
-            const clientID = process.env.OPENCODE_VERCEL_CLIENT_ID ?? "REPLACE_ME"
+            // TODO(opencode): replace with the client ID of OpenCode's Vercel OAuth app.
+            const clientID = process.env.OPENCODE_VERCEL_CLIENT_ID
+            if (!clientID)
+              return yield* Effect.fail(new Error("Sign in with Vercel needs a client ID in OPENCODE_VERCEL_CLIENT_ID."))
             const discovery = yield* send(
               http,
               HttpClientRequest.get("https://vercel.com/.well-known/openid-configuration"),

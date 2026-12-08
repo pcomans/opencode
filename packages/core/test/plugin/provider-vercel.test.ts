@@ -3,6 +3,7 @@ import { Cause, Clock, Effect, Exit, Layer, Schedule, Stream } from "effect"
 import { HttpClient, HttpClientRequest, HttpClientResponse } from "effect/http"
 import { AI, ai } from "@opencode/ai/effect"
 import { Credential } from "@opencode/core/credential"
+import { Flag } from "@opencode/core/flag"
 import { Integration } from "@opencode/core/integration"
 import { Model } from "@opencode/core/model"
 import { ModelResolver } from "@opencode/core/model-resolver"
@@ -98,12 +99,20 @@ function backend() {
 const register = Effect.fn(function* (client: HttpClient.HttpClient) {
   const plugin = yield* Plugin.Service
   const host = yield* PluginHost.make(plugin, VercelPlugin.id)
-  yield* VercelPlugin.effect(host).pipe(Effect.provideService(HttpClient.HttpClient, client))
+  yield* VercelPlugin.effect(host).pipe(
+    Effect.provideService(HttpClient.HttpClient, client),
+    Effect.provide(Flag.testLayer([], { overrides: "vercel_signin" })),
+  )
   return yield* Integration.Service
 })
 
+const connect = (integrations: Integration.Interface, label?: string) =>
+  withEnv({ OPENCODE_VERCEL_CLIENT_ID: "test-opencode-app" }, () =>
+    integrations.oauth.connect({ integrationID, methodID, label }),
+  )
+
 const login = Effect.fn(function* (integrations: Integration.Interface, label?: string) {
-  const attempt = yield* integrations.oauth.connect({ integrationID, methodID, label })
+  const attempt = yield* connect(integrations, label)
   const authorization = new URL(attempt.url)
   const callback = new URL(authorization.searchParams.get("redirect_uri") ?? "")
   callback.searchParams.set("state", authorization.searchParams.get("state") ?? "")
@@ -130,6 +139,34 @@ const terminal = Effect.fn(function* (integrations: Integration.Interface, attem
 })
 
 describe("Vercel OAuth", () => {
+  it.effect("offers no sign-in while the vercel_signin flag is off", () =>
+    Effect.gen(function* () {
+      const server = backend()
+      const plugin = yield* Plugin.Service
+      const host = yield* PluginHost.make(plugin, VercelPlugin.id)
+      yield* VercelPlugin.effect(host).pipe(
+        Effect.provideService(HttpClient.HttpClient, server.client),
+        Effect.provide(Flag.testLayer([], { overrides: "all,-vercel_signin" })),
+      )
+      const integration = yield* (yield* Integration.Service).get(integrationID)
+      expect(integration).toBeUndefined()
+    }),
+  )
+
+  it.effect("fails sign-in without a client ID", () =>
+    withEnv({ OPENCODE_VERCEL_CLIENT_ID: undefined }, () =>
+      Effect.gen(function* () {
+        const server = backend()
+        const integrations = yield* register(server.client)
+        const failure = yield* integrations.oauth.connect({ integrationID, methodID }).pipe(Effect.flip)
+        expect(Cause.squash(Cause.fail(failure))).toMatchObject({
+          cause: { message: "Sign in with Vercel needs a client ID in OPENCODE_VERCEL_CLIENT_ID." },
+        })
+        expect(server.requests).toEqual([])
+      }),
+    ),
+  )
+
   it.effect("registers sign-in alongside existing key and environment credentials", () =>
     Effect.gen(function* () {
       const server = backend()
@@ -348,7 +385,7 @@ describe("Vercel OAuth", () => {
       yield* integrations.connection.key({ integrationID, key: "previous-key", label: "Previous" })
       const before = yield* credentials.list(integrationID)
       const active = yield* integrations.connection.active(integrationID)
-      const attempt = yield* integrations.oauth.connect({ integrationID, methodID })
+      const attempt = yield* connect(integrations)
       const redirect = new URL(new URL(attempt.url).searchParams.get("redirect_uri") ?? "")
       yield* integrations.oauth.cancel({ integrationID, attemptID: attempt.attemptID })
       expect(Exit.isFailure(yield* Effect.tryPromise(() => fetch(redirect)).pipe(Effect.exit))).toBe(true)
@@ -368,7 +405,7 @@ describe("Vercel OAuth", () => {
       Effect.gen(function* () {
         const server = backend()
         const integrations = yield* register(server.client)
-        const attempt = yield* integrations.oauth.connect({ integrationID, methodID })
+        const attempt = yield* connect(integrations)
         const authorization = new URL(attempt.url)
         const callback = new URL(authorization.searchParams.get("redirect_uri") ?? "")
         Object.entries(scenario.params).forEach(([key, value]) => callback.searchParams.set(key, value))
@@ -406,7 +443,7 @@ describe("Vercel OAuth", () => {
         const server = backend()
         const integrations = yield* register(server.client)
         const credentials = yield* Credential.Service
-        const attempt = yield* integrations.oauth.connect({ integrationID, methodID })
+        const attempt = yield* connect(integrations)
         const authorization = new URL(attempt.url)
         const callback = new URL(authorization.searchParams.get("redirect_uri") ?? "")
         callback.searchParams.set("state", authorization.searchParams.get("state") ?? "")
@@ -435,7 +472,7 @@ describe("Vercel OAuth", () => {
       server.replies.teams.push({ status: 200, body: { teams: [team], pagination: { next: null } } })
       const integrations = yield* register(server.client)
       const attempts = yield* Effect.all(
-        ["First", "Second"].map((label) => integrations.oauth.connect({ integrationID, methodID, label })),
+        ["First", "Second"].map((label) => connect(integrations, label)),
       )
       const urls = attempts.map((attempt) => new URL(attempt.url))
       expect(urls[0]?.searchParams.get("state")).not.toBe(urls[1]?.searchParams.get("state"))
