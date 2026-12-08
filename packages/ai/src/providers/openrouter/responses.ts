@@ -1,4 +1,6 @@
-import type { OpenResponsesProviderOptionsInput } from "../open-responses-options.js"
-import type { OpenRouter } from "../openrouter.js"
-export { responsesModel as model } from "../openrouter.js"
-export type Settings = OpenRouter.Settings<OpenResponsesProviderOptionsInput>
+import { Provider } from "../../provider.js"
+import { openrouter } from "../openrouter.js"
+
+export type Settings = Provider.SettingsOf<typeof openrouter, "responses">
+
+export const model = Provider.entrypoint(openrouter, { api: "responses" })

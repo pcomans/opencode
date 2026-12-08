@@ -6,19 +6,30 @@ import { useWorkspaceLocation } from "@/workspaces/location"
 import { useProviders } from "@/providers/catalog/providers"
 import { useData } from "@/runtime/server/current"
 import { normalizeAgentList, normalizeProviderList } from "@/runtime/server/global-sync/utils"
-import { useModels } from "@/providers/models/models"
-import { cycleModelVariant, getConfiguredAgentVariant, resolveModelVariant } from "@/providers/models/variant"
+import { isFreeModel, useModels } from "@/providers/models/models"
+import { modelBadge } from "@/usage/limits"
+import { createUsageLimits } from "@/usage/model"
+import {
+  cycleModelVariant,
+  durableVariantSelection,
+  getConfiguredAgentVariant,
+  INHERIT_VARIANT,
+  resolveModelVariant,
+  variantSelectionFrom,
+} from "@/providers/models/variant"
+import type { AgentChoices } from "@/providers/models/selection-machine"
 import { useComposerState } from "./persistence"
 import { useConfiguredModel } from "@/providers/models/configured"
 import { useGlobal } from "@/runtime/server/runtime"
 import { composerModelLabelKey, composerModelLabels, composerProviderName } from "./model-label"
 
-export function createComposerControls(input: { model?: ModelSelection } = {}) {
+export function createComposerControls(input: { model?: ModelSelection; sessionID?: () => string | undefined } = {}) {
   const local = useLocal()
   const sdk = useWorkspaceLocation()
   const data = useData()
   const providers = useProviders(() => sdk().directory)
   const models = useGlobal().models
+  const usage = createUsageLimits({ model: () => (input.model ?? local.model).current(), sessionID: input.sessionID })
 
   const modelLabels = createMemo(() =>
     composerModelLabels(
@@ -79,6 +90,10 @@ export function createComposerControls(input: { model?: ModelSelection } = {}) {
       label: composerModelLabels(match.all, match.connected).get(
         composerModelLabelKey(expected.model.providerID, expected.model.modelID),
       ),
+      // Usage limits aren't known yet, but a free model reads as free from the first frame.
+      badge: isFreeModel({ provider: { id: expected.model.providerID }, cost: match.model.cost })
+        ? ({ kind: "free" } as const)
+        : undefined,
       variants,
       variant:
         resolveModelVariant({
@@ -93,6 +108,7 @@ export function createComposerControls(input: { model?: ModelSelection } = {}) {
   return createMemo<ComposerControls>(() => {
     const selection = input.model ?? local.model
     const key = selection.key()
+    const current = selection.current()
 
     return {
       agents: {
@@ -113,6 +129,7 @@ export function createComposerControls(input: { model?: ModelSelection } = {}) {
           ),
         label: key && modelLabels().get(composerModelLabelKey(key.providerID, key.modelID)),
         paid: providers.paid().length > 0,
+        badge: modelBadge(current, { free: !!current && isFreeModel(current), info: usage() }),
         // The session's model applies only to its agent, so resolve agents before showing a model.
         loading: loading(),
         preview: preview(),
@@ -191,7 +208,12 @@ export function createComposerModelSelection(input: {
 
   const selection = {
     trackSessionCommit: local.model.trackSessionCommit,
-    remembered: () => Object.fromEntries(Object.entries(remembered).map(([name, model]) => [name, { model }])),
+    remembered: (): AgentChoices =>
+      Object.fromEntries(
+        Object.entries(remembered).flatMap(([name, model]) =>
+          model ? [[name, { providerID: model.providerID, modelID: model.modelID, variant: INHERIT_VARIANT }]] : [],
+        ),
+      ),
     ready: Object.assign(() => models.ready() && configuredModel.ready(), { promise: models.ready.promise }),
     key,
     current,
@@ -217,6 +239,7 @@ export function createComposerModelSelection(input: {
         if (item && !valid(item)) return
         const previous = current()
         const same = item && previous?.provider.id === item.providerID && previous.id === item.modelID
+
         prompt.model.set(
           item ? { ...item, variant: same ? (selection.variant.current() ?? null) : undefined } : undefined,
         )
@@ -247,18 +270,14 @@ export function createComposerModelSelection(input: {
           })
         )
       },
-      selected() {
-        const model = prompt.model.current()
-
-        return model && valid(model) ? model.variant : undefined
-      },
       current(item?: ModelKey) {
         const model = item ? models.find(item) : current()
         const same = !item || (current()?.provider.id === item.providerID && current()?.id === item.modelID)
+        const prompted = prompt.model.current()
 
         return resolveModelVariant({
           variants: Object.keys(model?.variants ?? {}),
-          selected: same ? this.selected() : undefined,
+          selected: same && prompted && valid(prompted) ? variantSelectionFrom(prompted.variant) : INHERIT_VARIANT,
           configured: this.configured(model),
           preferred: model ? models.variant.get({ providerID: model.provider.id, modelID: model.id }) : undefined,
         })
@@ -282,7 +301,7 @@ export function createComposerModelSelection(input: {
         this.set(
           cycleModelVariant({
             variants,
-            selected: this.current() ?? null,
+            selected: durableVariantSelection(this.current()),
             configured: undefined,
           }),
         )

@@ -1,19 +1,21 @@
-export { Extraction, ExtractionModel, ExtractionRequest, ExtractionResponse } from "./experimental/extraction.js"
+export { Extraction, ExtractionResponse } from "./experimental/extraction.js"
+export { cloudflareWorkersAIExtractionModel } from "./experimental/cloudflare-run-extraction.js"
 export type {
   ExtractionAnswerFor,
   ExtractionAnswersFor,
   ExtractionField,
   ExtractionFields,
+  ExtractionModel,
   ExtractionModelOptions,
   ExtractionOptions,
-  ExtractionRequestFor,
+  ExtractionRequest,
   ExtractionRequestInput,
   ExtractionResponseFor,
-  ExtractionRoute,
 } from "./experimental/extraction.js"
 export { Realtime } from "./experimental/realtime.js"
 export type {
   RealtimeConnectInput,
+  RealtimeEngine,
   RealtimeSession,
   RealtimeTransport,
   RealtimeTransportInput,
